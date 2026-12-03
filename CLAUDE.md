@@ -39,8 +39,8 @@ just install              # Release build to ~/.claude/, then `setup`: rewrites 
 | `Workspace` | `current_dir: Option<String>` | Working directory (required for meaningful output). `git_worktree` is deliberately ignored: the path already shows where you are |
 | `Model` | `display_name: Option<String>` | Model name shown in statusline; `" (1M context)"` is stripped |
 | `OutputStyle` | `name: Option<String>` | Style label (e.g. "explanatory") shown in parens; suppressed when it's `default` (the badge marks deviation, not the norm) |
-| `ContextWindow` | `context_window_size`, `used_percentage`, `current_usage` | Context usage data: drives the bar fill (percentage) and the token figure beside it (`context_tokens()`); bar shows a `┊` tick at the 200k boundary when `context_window_size > 200000` |
-| `CurrentUsage` | `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` | Token breakdown for the context figure and manual % fallback; also feeds the cache hit-rate indicator |
+| `ContextWindow` | `context_window_size`, `used_percentage`, `current_usage` | Context usage data. Tokens over `context_window_size` fill the bar and give the figure beside it (`context_tokens()`). `used_percentage` is measured against the auto-compact window since Claude Code v2.1.336, so it colors the figure and, divided into the token count, locates the bar's `┊` tick (`compact_window()`) |
+| `CurrentUsage` | `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` | Token breakdown for the context bar and figure; also feeds the cache hit-rate indicator |
 | `Cost` | `total_cost_usd`, `total_lines_added`, `total_lines_removed` | Session cost and line change stats |
 | `Agent` | `name: Option<String>` | Agent name when running as a sub-agent |
 | `Pr` | `number: Option<u64>`, `review_state: Option<String>`, `kind: Option<String>` | Open PR badge glued to the git branch; present only inside a git repo with an open PR. `kind == "mr"` (GitLab, v2.1.234+) switches the sigil from `#` to `!`. `url` is ignored (not displayable) |
@@ -63,7 +63,7 @@ The remaining documented fields (`cwd`, `session_id`, `session_name` (the CLI al
 3. **Git branch**: Via a single `git status --porcelain=v2 --branch` call, colored green. Decorations append in this order: `*` (red, when dirty), `↑N` (ahead), `↓M` (behind), `#N` (PR badge, from `pr.number`, colored by `pr.review_state`: approved=green, changes_requested=red, pending=yellow, draft/absent=gray; `!N` when `pr.kind == "mr"`). No worktree marker: the shortened path already shows a linked worktree's directory, and a prompt shows the branch
 4. **Lines changed**: `+N -M` from cost data, green/red, glued to the branch component
 5. **Model**: Model name in orange (no icon — the name self-identifies), followed by suffixes that each mark a deviation from the norm, in this order: Nerd Font bolt (`fast_mode`), `·<effort>` (`·max`, etc.; `high` suppressed), `·nothink` (`thinking.enabled == false`), style in gray parens (suppressed for `default`)
-6. **Context bar**: 15-char progress bar (█/░) filled by percentage + the token count (`44k`, `230k`, via `format_tokens(context_tokens())`), color-coded via `pct_color()` (red ≥90%, orange ≥70%, yellow ≥50%, gray <50%); `┊` tick inserted at the 200k boundary when `context_window_size > 200000`. The bar shows the fraction, the number the absolute — one of each
+6. **Context bar**: 15-char progress bar (█/░) spanning the model's whole context window, filled by `context_tokens()` over `context_window_size`, + the token count (`44k`, `230k`, via `format_tokens`). A `┊` tick marks the auto-compact window (`compact_window()`), where compaction cuts in: cell 6 of 15 for the default 400k on a 1M model. No tick when compaction waits for a full window (auto-compact off or set to the whole window, or a payload from before v2.1.336). The figure is color-coded via `pct_color()` (red ≥90%, orange ≥70%, yellow ≥50%, gray <50%) on `used_percentage`, i.e. nearness to compaction, not on the bar's fraction. The bar shows the fraction, the number the absolute — one of each
 7. **Cost**: Dollar amount, color-coded (green <$5, yellow <$20, red ≥$20)
 8. **Agent**: Agent name in gray with icon
 9. **Rate limits**: `5h NN%` and/or `7d NN%`, percentages color-coded via `pct_color()`; both windows separated by `·`. Each window appends a gray reset countdown (e.g. `·2h 12m`, day-aware as `·5d 2h`) glued to its percentage, shown only when that window is ≥50% used and `resets_at` is in the future (a stale/elapsed timestamp degrades to no countdown)
@@ -100,6 +100,7 @@ Constants defined at the top of `lib.rs`: `RESET`, `RED`, `GREEN`, `YELLOW`, `CY
 - `format_break_time(epoch_secs, tz)` — Epoch → compact local wall-clock time (`3:42pm`) via jiff; takes the timezone as a parameter so tests can pin a fixed offset
 - `base_input_price(display_name)` — Family-matched base input $/MTok (fable/mythos 10, opus 5, sonnet 3, haiku 1); `None` for unknown families
 - `context_tokens(ctx)` — Tokens in the context window from `current_usage`, falling back to `used_percentage` × window size
+- `compact_window(ctx)` — Auto-compact window in tokens, recovered as tokens ÷ `used_percentage`. The percentage arrives as a whole number, so a range of windows fits; returns the roundest candidate in that range (multiples of 100k, then 50k, then 10k, else the raw quotient). `None` when the range reaches `context_window_size`
 - `project_next_cost(tokens, base, ttl_secs)` — Pure math: `(warm, cold)` input-side next-message cost; warm = 0.1×, cold = 1.25× (5m) or 2× (1h)
 - `format_money(usd)` — `<1¢` / `20¢` / `$4.00`; rounds to integer cents first so branch and display agree at the dollar boundary
 - `format_tokens(n)` — Compact token count for the context bar: `512` / `44k` / `1.0M`; rounds to the nearest thousand and rolls into millions when it would otherwise read `1000k`
@@ -107,7 +108,7 @@ Constants defined at the top of `lib.rs`: `RESET`, `RED`, `GREEN`, `YELLOW`, `CY
 ### Display Format
 
 ```
-[N] path  branch*↑2↓1 #1234(+N -M) • Model·ultra·nothink (style) • 󱦛 ███┊░░░░░░░░░░░░ 230k
+[N] path  branch*↑2↓1 #1234(+N -M) • Model·ultra·nothink (style) • 󱦛 ███░░░┊░░░░░░░░░ 230k
 󰊖 $7.50 • 󰚩 agent • 5h 78%·2h 12m · 7d 34% • 󰑌 98% • 󰔛 3:42pm ·20¢→$4.00
 ```
 

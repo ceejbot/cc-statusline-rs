@@ -263,29 +263,26 @@ fn model_display(input: &StatusInput) -> String {
 }
 
 fn context_display(ctx: &ContextWindow) -> String {
-    // Use API-provided percentage when available, fall back to manual
-    // calculation
-    let pct = if let Some(api_pct) = ctx.used_percentage {
-        api_pct.min(100.0)
-    } else {
-        let window_size = ctx.context_window_size;
-        let used = ctx
-            .current_usage
-            .as_ref()
-            .map(|u| u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens)
-            .unwrap_or(0);
-        if window_size > 0 {
-            ((used as f64 * 100.0) / window_size as f64).min(100.0)
+    let tokens = context_tokens(ctx).unwrap_or(0);
+    // Share of the model's whole context window; no window reads as empty.
+    let window = ctx.context_window_size as f64;
+    let share = |count: u64| {
+        if window > 0.0 {
+            (count as f64 / window).min(1.0)
         } else {
             0.0
         }
     };
 
+    // The bar spans the whole context window, so the fill is the token count
+    // over that window. `used_percentage` can't drive it: since Claude Code
+    // v2.1.336 it is measured against the auto-compact window.
     let bar_width: usize = 15;
-    let filled = ((pct * bar_width as f64 / 100.0).round() as usize).min(bar_width);
-    // Tick the 200k boundary when the window is larger than 200k.
-    let tick_at = (ctx.context_window_size > 200_000)
-        .then(|| ((200_000.0 * bar_width as f64) / ctx.context_window_size as f64).round() as usize);
+    let cells = |count: u64| (share(count) * bar_width as f64).round() as usize;
+    let filled = cells(tokens);
+    // Tick where compaction will cut in. A tick on the bar's far edge would
+    // say nothing the edge doesn't, so it goes unmarked.
+    let tick_at = compact_window(ctx).map(cells).filter(|&at| at < bar_width);
     let mut bar = String::new();
     for i in 0..bar_width {
         if Some(i) == tick_at {
@@ -294,13 +291,16 @@ fn context_display(ctx: &ContextWindow) -> String {
         bar.push(if i < filled { '\u{2588}' } else { '\u{2591}' });
     }
 
-    // The bar already shows the fraction; the number adds the absolute.
-    // `context_tokens` makes the same usage-first / percentage-fallback
-    // choice, so the figure and the fill agree by construction.
+    // The color answers "how close is compaction?", which is exactly what
+    // `used_percentage` reports. Without it, fall back to the bar's fraction.
+    let urgency = ctx.used_percentage.unwrap_or(share(tokens) * 100.0).min(100.0);
+
+    // The bar already shows the fraction; the number adds the absolute. Both
+    // come from `context_tokens`, so they agree by construction.
     format!(
         "{LIGHT_MAGENTA}\u{f49b} {GRAY}{bar}{RESET} {}{}{RESET}",
-        pct_color(pct),
-        format_tokens(context_tokens(ctx).unwrap_or(0))
+        pct_color(urgency),
+        format_tokens(tokens)
     )
 }
 
@@ -682,6 +682,34 @@ fn context_tokens(ctx: &ContextWindow) -> Option<u64> {
                 .map(|pct| (pct / 100.0 * ctx.context_window_size as f64) as u64)
         })
         .filter(|&t| t > 0)
+}
+
+/// The auto-compact window in tokens, when compaction cuts in before the
+/// context window is full. Claude Code doesn't send the window; since
+/// v2.1.336 it sends `used_percentage` measured against it, so the window is
+/// tokens ÷ percentage. The percentage arrives rounded to a whole number,
+/// which leaves a range of windows that would all have produced it. Windows
+/// are configured as round numbers (`auto` is 400k, `/autocompact 500k`), so
+/// the roundest candidate in the range is the one that was set.
+///
+/// None when the range reaches the full context window: auto-compact is off
+/// or set to the whole window, or the payload predates the change and its
+/// percentage was of the context window all along.
+fn compact_window(ctx: &ContextWindow) -> Option<u64> {
+    let tokens = context_tokens(ctx)? as f64;
+    // Below 1% the range of candidates is unbounded.
+    let pct = ctx.used_percentage.filter(|&p| p >= 1.0)?;
+    let (low, high) = (tokens * 100.0 / (pct + 0.5), tokens * 100.0 / (pct - 0.5));
+    if high >= ctx.context_window_size as f64 {
+        return None;
+    }
+    let estimate = tokens * 100.0 / pct;
+    let window = [100_000.0, 50_000.0, 10_000.0]
+        .into_iter()
+        .map(|step| (estimate / step).round() * step)
+        .find(|candidate| (low..=high).contains(candidate))
+        .unwrap_or(estimate);
+    Some(window.round() as u64)
 }
 
 /// Share of the last turn's prompt served from the cache, as a percentage.
@@ -1196,6 +1224,67 @@ mod tests {
     fn context_tokens_absent_when_no_data() {
         let ctx: ContextWindow = serde_json::from_str(r#"{"context_window_size": 1000000}"#).expect("ctx deserializes");
         assert_eq!(context_tokens(&ctx), None);
+    }
+
+    // --- auto-compact window ---
+
+    fn ctx_with(window_size: u64, used_percentage: f64, tokens: u64) -> ContextWindow {
+        ContextWindow {
+            context_window_size: window_size,
+            used_percentage: Some(used_percentage),
+            current_usage: Some(CurrentUsage {
+                cache_read_input_tokens: tokens,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn compact_window_recovers_the_default_auto_window() {
+        assert_eq!(compact_window(&ctx_with(1_000_000, 50.0, 200_000)), Some(400_000));
+    }
+
+    #[test]
+    fn compact_window_survives_coarse_rounding_early_in_a_session() {
+        // 21,900 / 400k is 5.475%, sent as 5. Naive division gives 438k.
+        assert_eq!(compact_window(&ctx_with(1_000_000, 5.0, 21_900)), Some(400_000));
+        // 9,900 / 400k is 2.475%, sent as 2: anything from 396k to 660k fits.
+        assert_eq!(compact_window(&ctx_with(1_000_000, 2.0, 9_900)), Some(500_000));
+        assert_eq!(compact_window(&ctx_with(1_000_000, 2.0, 8_000)), Some(400_000));
+    }
+
+    #[test]
+    fn compact_window_keeps_an_unround_window() {
+        // A window raised for load needn't be round. 526,500 at 90% leaves
+        // 581.8k to 588.3k, which holds no multiple of 10k.
+        assert_eq!(compact_window(&ctx_with(1_000_000, 90.0, 526_500)), Some(585_000));
+        // A wider range still settles on its roundest member.
+        assert_eq!(compact_window(&ctx_with(1_000_000, 50.0, 291_700)), Some(580_000));
+    }
+
+    #[test]
+    fn compact_window_on_a_small_context_window() {
+        assert_eq!(compact_window(&ctx_with(200_000, 40.0, 60_000)), Some(150_000));
+    }
+
+    #[test]
+    fn compact_window_absent_when_percentage_is_of_the_full_window() {
+        // The sample payload from the statusline docs: 15,500 of 200k is 8%.
+        assert_eq!(compact_window(&ctx_with(200_000, 8.0, 15_500)), None);
+        // 11,000 of 200k is 5.5%, which rounds up to 6.
+        assert_eq!(compact_window(&ctx_with(200_000, 6.0, 11_000)), None);
+        assert_eq!(compact_window(&ctx_with(1_000_000, 22.0, 220_000)), None);
+    }
+
+    #[test]
+    fn compact_window_absent_without_enough_to_divide() {
+        assert_eq!(compact_window(&ctx_with(1_000_000, 0.0, 3_000)), None);
+        assert_eq!(compact_window(&ctx_with(1_000_000, 50.0, 0)), None);
+        let no_pct = ContextWindow {
+            used_percentage: None,
+            ..ctx_with(1_000_000, 0.0, 200_000)
+        };
+        assert_eq!(compact_window(&no_pct), None);
     }
 
     // --- cache hit rate ---
@@ -1842,26 +1931,63 @@ mod tests {
         assert!(!output.contains("7d"));
     }
 
-    // --- 200k tick ---
+    // --- auto-compact tick ---
 
     #[test]
-    fn statusline_200k_tick_on_one_million_window() {
+    fn statusline_ticks_the_auto_compact_window() {
+        // 200k of a 1M window is 3 cells; the 400k auto-compact window ends
+        // at cell 6. 200k is 50% of 400k.
+        let json = r#"{
+            "workspace": {"current_dir": "/tmp"},
+            "context_window": {
+                "context_window_size": 1000000, "used_percentage": 50,
+                "current_usage": {"input_tokens": 1000, "cache_creation_input_tokens": 9000, "cache_read_input_tokens": 190000}
+            }
+        }"#;
+        let input: StatusInput = serde_json::from_str(json).expect("auto-compact JSON deserializes");
+        let output = render(&input);
+        assert!(output.contains("███░░░┊░░░░░░░░░"), "got: {output}");
+    }
+
+    #[test]
+    fn statusline_colors_context_by_nearness_to_compaction() {
+        // 368k barely dents a 1M bar, but it is 92% of the way to compaction.
+        let json = r#"{
+            "workspace": {"current_dir": "/tmp"},
+            "context_window": {
+                "context_window_size": 1000000, "used_percentage": 92,
+                "current_usage": {"input_tokens": 1000, "cache_creation_input_tokens": 7000, "cache_read_input_tokens": 360000}
+            }
+        }"#;
+        let input: StatusInput = serde_json::from_str(json).expect("near-compaction JSON deserializes");
+        let output = render(&input);
+        assert!(output.contains("██████┊░░░░░░░░░"), "got: {output}");
+        assert!(output.contains(&format!("{RED}368k")), "got: {output}");
+    }
+
+    #[test]
+    fn statusline_no_tick_when_compaction_waits_for_a_full_window() {
+        // 100k is 50% of the 200k window itself: nothing to mark.
+        let json = r#"{
+            "workspace": {"current_dir": "/tmp"},
+            "context_window": {
+                "context_window_size": 200000, "used_percentage": 50,
+                "current_usage": {"input_tokens": 1000, "cache_creation_input_tokens": 9000, "cache_read_input_tokens": 90000}
+            }
+        }"#;
+        let input: StatusInput = serde_json::from_str(json).expect("200k-window JSON deserializes");
+        let output = render(&input);
+        assert!(!output.contains('┊'));
+    }
+
+    #[test]
+    fn statusline_no_tick_without_token_counts() {
+        // A bare percentage can't locate the auto-compact window.
         let json = r#"{
             "workspace": {"current_dir": "/tmp"},
             "context_window": {"context_window_size": 1000000, "used_percentage": 22}
         }"#;
-        let input: StatusInput = serde_json::from_str(json).expect("1M-window JSON deserializes");
-        let output = render(&input);
-        assert!(output.contains('┊'));
-    }
-
-    #[test]
-    fn statusline_no_tick_on_200k_window() {
-        let json = r#"{
-            "workspace": {"current_dir": "/tmp"},
-            "context_window": {"context_window_size": 200000, "used_percentage": 50}
-        }"#;
-        let input: StatusInput = serde_json::from_str(json).expect("200k-window JSON deserializes");
+        let input: StatusInput = serde_json::from_str(json).expect("percentage-only JSON deserializes");
         let output = render(&input);
         assert!(!output.contains('┊'));
     }

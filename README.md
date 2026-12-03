@@ -38,7 +38,7 @@ From a clone, `just install` builds from source, copies the binary to `~/.claude
 
 ## What it shows
 
-<img alt="a single-line statusline showing a shortened path, a git branch three commits ahead with +292 -186 lines changed, the model Fable 5, a context bar at 19% with the 200k tick, $20.65 session cost in red, a 100% cache hit rate in green with a recycle icon, a 1:09am cache expiry, and a next-message cost of 19¢ in gold fading to $3.90 after expiry" src="example.png" />
+<img alt="a single-line statusline showing a shortened path, a dirty git branch one commit behind with +49 -26 lines changed, the model Fable 5.2, a context bar two cells full at 166k tokens with a tick at the 400k auto-compact window, $4.68 session cost, a 100% cache hit rate with a recycle icon, a 1:57pm cache expiry, and a next-message cost of 17¢ in gold fading to $3.31 after expiry" src="example.png" />
 
 The components come in two groups, and the layout adapts: when the whole thing fits your terminal width with room to spare, it renders as one line; when it doesn't (long branch names were crowding the money out), the groups split into two.
 
@@ -49,7 +49,7 @@ The first group is identity — where you are, what the model is doing:
 - **Git branch**, with a red `*` when dirty, `↑`/`↓` ahead-behind counts, and a `#1234` PR badge colored by review state (`!1234` for a GitLab merge request)
 - **Lines added and removed** this session
 - **Model name**, with a bolt when fast mode is on, a reasoning-effort suffix (`·max`), `·nothink` when extended thinking is off, and the output style in parens — each shown only when it deviates from the defaults
-- **Context-window usage** as a progress bar with the token count beside it (`44k`, `230k`), color-shifting as it fills; 1M-context models get a `┊` tick at the 200k boundary. The bar shows the fraction, the number shows the absolute
+- **Context-window usage** as a progress bar with the token count beside it (`44k`, `230k`), color-shifting as compaction nears; a `┊` tick marks the auto-compact window (400k by default on 1M-context models), where Claude Code will compact the conversation. If the tick sits further left than you'd like, `/autocompact` moves it: `/autocompact 1M` uses the whole window. The bar shows the fraction, the number shows the absolute
 
 The second group is accounting:
 
