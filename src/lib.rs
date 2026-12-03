@@ -865,7 +865,7 @@ fn format_break_time(epoch_secs: u64, tz: &jiff::tz::TimeZone) -> String {
     let Ok(ts) = jiff::Timestamp::from_second(epoch_secs.min(i64::MAX as u64) as i64) else {
         return String::new();
     };
-    let zoned = ts.to_zoned(tz.clone());
+    let zoned = ts.to_zoned_datetime(tz.clone());
     jiff::fmt::strtime::format("%-I:%M%P", &zoned).unwrap_or_default()
 }
 
