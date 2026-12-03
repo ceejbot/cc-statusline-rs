@@ -2,7 +2,7 @@ use std::io::{self, Read};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 // ANSI color constants
 const RESET: &str = "\x1b[0m";
@@ -179,29 +179,56 @@ pub fn setup(command_override: Option<&str>) -> Result<String, String> {
     Ok(format!("{verb} {} — statusLine command: {command}", settings.display()))
 }
 
-/// Pure merge: replace the `statusLine` key in the settings JSON, leaving all
-/// sibling keys untouched. `existing` is the raw file contents, or None when
-/// the file doesn't exist yet. A file that doesn't parse as a JSON object is
-/// an error, never clobbered.
+/// Pure merge: point the `statusLine` entry in the settings JSON at `command`
+/// and change nothing else. Setup owns only `type` and `command` inside that
+/// entry; whatever else is there (a tuned `refreshInterval`, `padding`) is the
+/// user's choice and survives. So do the file's key order, its indentation,
+/// and whether it ends in a newline. `existing` is the raw file contents, or
+/// None when the file doesn't exist yet. A file that doesn't parse as a JSON
+/// object is an error, never clobbered.
 fn merge_statusline(existing: Option<&str>, command: &str) -> Result<String, String> {
-    let mut root = match existing.map(str::trim).filter(|text| !text.is_empty()) {
+    let existing = existing.filter(|text| !text.trim().is_empty());
+    let mut root = match existing {
         None => serde_json::Value::Object(serde_json::Map::new()),
         Some(text) => serde_json::from_str(text).map_err(|e| format!("not valid JSON ({e}); leaving it alone"))?,
     };
     let obj = root
         .as_object_mut()
         .ok_or_else(|| "top level is not a JSON object; leaving it alone".to_string())?;
-    obj.insert(
-        "statusLine".to_string(),
-        serde_json::json!({
-            "type": "command",
-            "command": command,
-            "refreshInterval": 10,
-        }),
-    );
-    let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    out.push('\n');
+    // Edit the entry where it sits: removing and reinserting the key would
+    // move it to the end of the file.
+    let slot = obj.entry("statusLine").or_insert(serde_json::Value::Null);
+    let mut entry = match slot.take() {
+        serde_json::Value::Object(entry) => entry,
+        _ => serde_json::Map::new(),
+    };
+    entry.insert("type".to_string(), "command".into());
+    entry.insert("command".to_string(), command.into());
+    // The cache clock's color bands only stay current if the line redraws
+    // while the session idles, so a fresh entry gets an interval.
+    entry.entry("refreshInterval").or_insert(10.into());
+    *slot = entry.into();
+
+    let indent = existing.and_then(indent_of).unwrap_or("  ");
+    let mut out = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+    root.serialize(&mut serde_json::Serializer::with_formatter(&mut out, formatter))
+        .map_err(|e| e.to_string())?;
+    let mut out = String::from_utf8(out).map_err(|e| e.to_string())?;
+    if existing.is_none_or(|text| text.ends_with('\n')) {
+        out.push('\n');
+    }
     Ok(out)
+}
+
+/// The indent unit a JSON file already uses: the leading whitespace of its
+/// first indented line. None for a file with no indented lines.
+fn indent_of(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let body = line.trim_start_matches([' ', '\t']);
+        let indent = &line[..line.len() - body.len()];
+        (!indent.is_empty() && !body.is_empty()).then_some(indent)
+    })
 }
 
 fn model_display(input: &StatusInput) -> String {
@@ -1994,13 +2021,63 @@ mod tests {
     }
 
     #[test]
-    fn merge_replaces_statusline_wholesale() {
-        // Stale sub-keys must not survive the merge (jq assignment semantics).
-        let existing = r#"{"statusLine": {"type": "command", "command": "/old", "padding": 2}}"#;
+    fn merge_keeps_keys_in_the_order_it_found_them() {
+        let existing =
+            r#"{"zebra": 1, "statusLine": {"refreshInterval": 30, "padding": 2, "command": "/old"}, "apple": 2}"#;
+        let merged = merge_statusline(Some(existing), "/new").expect("merge");
+        let root: serde_json::Value = serde_json::from_str(&merged).expect("output is JSON");
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            value.as_object().expect("an object").keys().cloned().collect()
+        };
+        assert_eq!(keys(&root), ["zebra", "statusLine", "apple"]);
+        // `type` was missing, so it joins at the end.
+        assert_eq!(
+            keys(&root["statusLine"]),
+            ["refreshInterval", "padding", "command", "type"]
+        );
+    }
+
+    #[test]
+    fn merge_adds_a_missing_statusline_after_the_existing_keys() {
+        let merged = merge_statusline(Some(r#"{"zebra": 1, "apple": 2}"#), "/new").expect("merge");
+        let root: serde_json::Value = serde_json::from_str(&merged).expect("output is JSON");
+        let keys: Vec<&String> = root.as_object().expect("an object").keys().collect();
+        assert_eq!(keys, ["zebra", "apple", "statusLine"]);
+    }
+
+    #[test]
+    fn merge_with_nothing_to_change_returns_the_file_byte_for_byte() {
+        // Tabs and no final newline, then four spaces with one.
+        let tabbed = "{\n\t\"zebra\": [\n\t\t1\n\t],\n\t\"statusLine\": {\n\t\t\"refreshInterval\": 30,\n\t\t\"command\": \"/bin/cc\",\n\t\t\"type\": \"command\"\n\t},\n\t\"apple\": {}\n}";
+        assert_eq!(merge_statusline(Some(tabbed), "/bin/cc").expect("merge"), tabbed);
+        let spaced = tabbed.replace('\t', "    ") + "\n";
+        assert_eq!(merge_statusline(Some(&spaced), "/bin/cc").expect("merge"), spaced);
+    }
+
+    #[test]
+    fn merge_keeps_the_users_statusline_choices() {
+        let existing = r#"{"statusLine": {"type": "command", "command": "/old", "refreshInterval": 30, "padding": 2}}"#;
         let merged = merge_statusline(Some(existing), "/new").expect("merge");
         let entry = statusline_value(&merged);
         assert_eq!(entry["command"], "/new");
-        assert!(entry.get("padding").is_none());
+        assert_eq!(entry["refreshInterval"], 30);
+        assert_eq!(entry["padding"], 2);
+    }
+
+    #[test]
+    fn merge_adds_a_refresh_interval_to_an_entry_without_one() {
+        let existing = r#"{"statusLine": {"type": "command", "command": "/old"}}"#;
+        let merged = merge_statusline(Some(existing), "/new").expect("merge");
+        assert_eq!(statusline_value(&merged)["refreshInterval"], 10);
+    }
+
+    #[test]
+    fn merge_replaces_a_statusline_that_is_not_an_object() {
+        let merged = merge_statusline(Some(r#"{"statusLine": "nonsense"}"#), "/new").expect("merge");
+        let entry = statusline_value(&merged);
+        assert_eq!(entry["type"], "command");
+        assert_eq!(entry["command"], "/new");
+        assert_eq!(entry["refreshInterval"], 10);
     }
 
     #[test]

@@ -4,7 +4,7 @@ Guidance for Claude Code when working in this repository.
 
 ## Project Overview
 
-A Rust statusline generator for Claude Code. Reads JSON from stdin, outputs an ANSI-colored statusline in one or two lines depending on terminal width. Line 1 (identity): working directory (fish-style shortened), git branch, lines changed, model name, context window usage (progress bar + token count). Line 2 (accounting): session cost, agent name, rate limits, the last turn's cache hit rate, and the cache clock with a projected next-message cost (warm vs cold). When everything fits the terminal comfortably on one line, both groups render as a single line.
+A Rust statusline generator for Claude Code. Reads JSON from stdin, outputs an ANSI-colored statusline in one or two lines depending on terminal width. Line 1 (identity): working directory (fish-style shortened), git branch, lines changed, model name, context window usage (progress bar + token count). Line 2 (accounting): session cost, agent name, rate limits, the last turn's cache hit rate, and the cache clock with a projected next-message cost (warm vs cold). When everything fits the terminal comfortably on one line, both groups render as a single line. A `setup` subcommand points Claude Code's `statusLine` setting at the binary.
 
 ## Key Commands
 
@@ -16,6 +16,7 @@ cargo clippy              # Lint
 cargo fmt                 # Format
 cargo test                # Run unit tests
 just ci                   # Run all CI checks (fmt, clippy, tests)
+just install              # Release build to ~/.claude/, then `setup`: rewrites statusLine in ~/.claude/settings.json
 ```
 
 **Important**: Never generate test JSON files. Use `test.json` in the repo root or look in `~/.claude`.
@@ -24,7 +25,7 @@ just ci                   # Run all CI checks (fmt, clippy, tests)
 
 ### Entry Point
 
-**src/main.rs**: Calls `statusline()` from the library and prints the result. No CLI argument handling.
+**src/main.rs**: Argument dispatch only. No arguments: print `statusline()`. `setup [--command <path>]`: call `setup()` and print its message, exiting 1 on error. Anything else prints usage and exits 2.
 
 **src/lib.rs**: All logic lives here.
 
@@ -75,9 +76,11 @@ Constants defined at the top of `lib.rs`: `RESET`, `RED`, `GREEN`, `YELLOW`, `CY
 
 ### Key Functions
 
-All internal; only `statusline()` is `pub`.
+`statusline()` and `setup()` are the public interface; everything else is internal.
 
 - `statusline()` — Main orchestrator, returns the assembled String
+- `setup(command_override)` — IO shell for the `setup` subcommand: writes the merged settings to `~/.claude/settings.json` through a temp file and rename. The command defaults to `current_exe()`, deliberately uncanonicalized so a Homebrew symlink survives upgrades
+- `merge_statusline(existing, command)` — Pure merge: sets `type` and `command` inside the `statusLine` entry and keeps everything else the user put there (`refreshInterval`, `padding`), adding `refreshInterval: 10` only when the entry has none. Nothing else in the file changes: sibling keys, key order (the entry is edited in place; `serde_json`'s `preserve_order` feature keeps the rest), indentation (`indent_of`), and the presence of a final newline all carry through, so a setup with nothing to change returns the file byte for byte. Settings that aren't a JSON object are an error and stay untouched
 - `render(&StatusInput)` — Thin wrapper: reads `COLUMNS` via `terminal_cols()` and delegates
 - `render_with_width(&StatusInput, Option<usize>)` — Builds the display string from a parsed input; the width parameter decides single-line vs split layout (None → split), kept explicit for tests
 - `visible_width(&str)` — On-screen column count: ANSI CSI escapes are zero width, all other chars one cell
@@ -112,7 +115,7 @@ Claude Code renders each stdout line as a separate statusline row. The split hap
 
 ## Dependencies
 
-- **serde** + **serde_json**: JSON deserialization only
+- **serde** + **serde_json**: deserializing the stdin payload; reading and rewriting `settings.json` in `setup`. `preserve_order` is on so that rewrite keeps the user's key order; with it, `Map::remove` is a swap-remove that reorders keys, so edit entries in place
 - **jiff**: local-timezone formatting for the cache-break time
 - **External**: `git` (required for branch/repo detection)
 

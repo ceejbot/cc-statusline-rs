@@ -32,7 +32,7 @@ Anywhere with a Rust toolchain:
 cargo install cc-statusline-rs && cc-statusline-rs setup
 ```
 
-Prefer not to pipe curl into bash? Download the latest release from GitHub, put the binary wherever you like, and run `cc-statusline-rs setup` yourself. Setup rewrites the `statusLine` entry in `~/.claude/settings.json` to point at the binary, with `refreshInterval: 10`. Releases ship for ARM and Intel on all three OSes. Linux builds statically link musl, alas.
+Prefer not to pipe curl into bash? Download the latest release from GitHub, put the binary wherever you like, and run `cc-statusline-rs setup` yourself. Setup points the `statusLine` entry in `~/.claude/settings.json` at the binary and adds `refreshInterval: 10` if you haven't chosen one. Everything else in the file stays as you left it, key order and indentation included. Releases ship for ARM and Intel on all three OSes. Linux builds statically link musl, alas.
 
 From a clone, `just install` builds from source, copies the binary to `~/.claude/`, ad-hoc codesigns it (macOS), and runs the same setup.
 
