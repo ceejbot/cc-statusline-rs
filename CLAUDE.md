@@ -63,7 +63,7 @@ The remaining documented fields (`cwd`, `session_id`, `session_name` (the CLI al
 3. **Git branch**: Via a single `git status --porcelain=v2 --branch` call, colored green. Decorations append in this order: `*` (red, when dirty), `↑N` (ahead), `↓M` (behind), `#N` (PR badge, from `pr.number`, colored by `pr.review_state`: approved=green, changes_requested=red, pending=yellow, draft/absent=gray; `!N` when `pr.kind == "mr"`). No worktree marker: the shortened path already shows a linked worktree's directory, and a prompt shows the branch
 4. **Lines changed**: `+N -M` from cost data, green/red, glued to the branch component
 5. **Model**: Model name in orange (no icon — the name self-identifies), followed by suffixes that each mark a deviation from the norm, in this order: Nerd Font bolt (`fast_mode`), `·<effort>` (`·max`, etc.; `high` suppressed), `·nothink` (`thinking.enabled == false`), style in gray parens (suppressed for `default`)
-6. **Context bar**: 15-char progress bar (█/░) spanning the model's whole context window, filled by `context_tokens()` over `context_window_size`, + the token count (`44k`, `230k`, via `format_tokens`). A `┊` tick marks the auto-compact window (`compact_window()`), where compaction cuts in: cell 6 of 15 for the default 400k on a 1M model. No tick when compaction waits for a full window (auto-compact off or set to the whole window, or a payload from before v2.1.336). The figure is color-coded via `pct_color()` (red ≥90%, orange ≥70%, yellow ≥50%, gray <50%) on `used_percentage`, i.e. nearness to compaction, not on the bar's fraction. The bar shows the fraction, the number the absolute — one of each
+6. **Context bar**: 15-char progress bar (█/░) spanning the model's whole context window, filled by `context_tokens()` over `context_window_size`, + the token count (`44k`, `230k`, via `format_tokens`). A `┊` tick marks the auto-compact window (`compact_window()`), where compaction cuts in: cell 6 of 15 for the default 400k on a 1M model. No tick when compaction waits for a full window (auto-compact off or set to the whole window, or a payload from before v2.1.336). A solid `│` mark sits at `wrap_up_at()` of that window, the point to start a retro or handoff so it fits before compaction: 320k for the default 400k, cell 5 of 15. The mark keeps at least one cell left of the tick, and is dropped when no cell lies to the tick's left or when there is no tick. Once the token count reaches the mark, ` wrap up` follows the figure in the figure's color; the badge marks the deviation, the mark only shows where it lies. The figure is color-coded via `pct_color()` (red ≥90%, orange ≥70%, yellow ≥50%, gray <50%) on `used_percentage`, i.e. nearness to compaction, not on the bar's fraction. The bar shows the fraction, the number the absolute — one of each
 7. **Cost**: Dollar amount, color-coded (green <$5, yellow <$20, red ≥$20)
 8. **Agent**: Agent name in gray with icon
 9. **Rate limits**: `5h NN%` and/or `7d NN%`, percentages color-coded via `pct_color()`; both windows separated by `·`. Each window appends a gray reset countdown (e.g. `·2h 12m`, day-aware as `·5d 2h`) glued to its percentage, shown only when that window is ≥50% used and `resets_at` is in the future (a stale/elapsed timestamp degrades to no countdown)
@@ -101,6 +101,7 @@ Constants defined at the top of `lib.rs`: `RESET`, `RED`, `GREEN`, `YELLOW`, `CY
 - `base_input_price(display_name)` — Family-matched base input $/MTok (fable/mythos 10, opus 5, sonnet 3, haiku 1); `None` for unknown families
 - `context_tokens(ctx)` — Tokens in the context window from `current_usage`, falling back to `used_percentage` × window size
 - `compact_window(ctx)` — Auto-compact window in tokens, recovered as tokens ÷ `used_percentage`. The percentage arrives as a whole number, so a range of windows fits; returns the roundest candidate in that range (multiples of 100k, then 50k, then 10k, else the raw quotient). `None` when the range reaches `context_window_size`
+- `wrap_up_at(compact_window)` — Token count at which to start wrapping up: the window less `WRAP_UP_RESERVE` (80k, the 90th-to-95th percentile of context a session retro consumed across 180 stored retros), capped at a quarter of a small window
 - `project_next_cost(tokens, base, ttl_secs)` — Pure math: `(warm, cold)` input-side next-message cost; warm = 0.1×, cold = 1.25× (5m) or 2× (1h)
 - `format_money(usd)` — `<1¢` / `20¢` / `$4.00`; rounds to integer cents first so branch and display agree at the dollar boundary
 - `format_tokens(n)` — Compact token count for the context bar: `512` / `44k` / `1.0M`; rounds to the nearest thousand and rolls into millions when it would otherwise read `1000k`
@@ -108,7 +109,7 @@ Constants defined at the top of `lib.rs`: `RESET`, `RED`, `GREEN`, `YELLOW`, `CY
 ### Display Format
 
 ```
-[N] path  branch*↑2↓1 #1234(+N -M) • Model·ultra·nothink (style) • 󱦛 ███░░░┊░░░░░░░░░ 230k
+[N] path  branch*↑2↓1 #1234(+N -M) • Model·ultra·nothink (style) • 󱦛 ███░░│░┊░░░░░░░░░ 230k
 󰊖 $7.50 • 󰚩 agent • 5h 78%·2h 12m · 7d 34% • 󰑌 98% • 󰔛 3:42pm ·20¢→$4.00
 ```
 

@@ -49,7 +49,7 @@ The first group is identity — where you are, what the model is doing:
 - **Git branch**, with a red `*` when dirty, `↑`/`↓` ahead-behind counts, and a `#1234` PR badge colored by review state (`!1234` for a GitLab merge request)
 - **Lines added and removed** this session
 - **Model name**, with a bolt when fast mode is on, a reasoning-effort suffix (`·max`), `·nothink` when extended thinking is off, and the output style in parens — each shown only when it deviates from the defaults
-- **Context-window usage** as a progress bar with the token count beside it (`44k`, `230k`), color-shifting as compaction nears; a `┊` tick marks the auto-compact window (400k by default on 1M-context models), where Claude Code will compact the conversation. If the tick sits further left than you'd like, `/autocompact` moves it: `/autocompact 1M` uses the whole window. The bar shows the fraction, the number shows the absolute
+- **Context-window usage** as a progress bar with the token count beside it (`44k`, `230k`), color-shifting as compaction nears; a `┊` tick marks the auto-compact window (400k by default on 1M-context models), where Claude Code will compact the conversation. If the tick sits further left than you'd like, `/autocompact` moves it: `/autocompact 1M` uses the whole window. A solid `│` mark sits 80k tokens before the tick: the point to start wrapping up, so a retro or a handoff fits before compaction cuts in. Past it, `wrap up` appears beside the token count. The bar shows the fraction, the number shows the absolute
 
 The second group is accounting:
 

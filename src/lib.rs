@@ -282,9 +282,22 @@ fn context_display(ctx: &ContextWindow) -> String {
     let filled = cells(tokens);
     // Tick where compaction will cut in. A tick on the bar's far edge would
     // say nothing the edge doesn't, so it goes unmarked.
-    let tick_at = compact_window(ctx).map(cells).filter(|&at| at < bar_width);
+    let compact = compact_window(ctx);
+    let tick_at = compact.map(cells).filter(|&at| at < bar_width);
+    // Mark where to start wrapping up, so the wrap-up fits before compaction.
+    // A cell is coarse (67k of a 1M window), so the mark keeps at least one
+    // cell left of the compaction tick; with no room to its left it is
+    // dropped and the badge below carries the signal alone.
+    let wrap_up = compact.map(wrap_up_at);
+    let mark_at = wrap_up
+        .map(cells)
+        .map(|at| tick_at.map_or(at, |tick| at.min(tick.saturating_sub(1))))
+        .filter(|&at| at < bar_width && Some(at) != tick_at);
     let mut bar = String::new();
     for i in 0..bar_width {
+        if Some(i) == mark_at {
+            bar.push('│');
+        }
         if Some(i) == tick_at {
             bar.push('┊');
         }
@@ -295,10 +308,18 @@ fn context_display(ctx: &ContextWindow) -> String {
     // `used_percentage` reports. Without it, fall back to the bar's fraction.
     let urgency = ctx.used_percentage.unwrap_or(share(tokens) * 100.0).min(100.0);
 
+    // Past the mark, say so: the badge appears only when it is time to act,
+    // and stays true if the display freezes.
+    let badge = if wrap_up.is_some_and(|at| tokens >= at) {
+        " wrap up"
+    } else {
+        ""
+    };
+
     // The bar already shows the fraction; the number adds the absolute. Both
     // come from `context_tokens`, so they agree by construction.
     format!(
-        "{LIGHT_MAGENTA}\u{f49b} {GRAY}{bar}{RESET} {}{}{RESET}",
+        "{LIGHT_MAGENTA}\u{f49b} {GRAY}{bar}{RESET} {}{}{badge}{RESET}",
         pct_color(urgency),
         format_tokens(tokens)
     )
@@ -710,6 +731,19 @@ fn compact_window(ctx: &ContextWindow) -> Option<u64> {
         .find(|candidate| (low..=high).contains(candidate))
         .unwrap_or(estimate);
     Some(window.round() as u64)
+}
+
+/// Context a wrap-up needs before compaction cuts in: a retro, a handoff, or
+/// both. Measured over 180 session retros in stored transcripts (2026-06 to
+/// 2026-12): a retro grew the context by 40k tokens at the median, 71k at
+/// the 90th percentile, and 86k at the 95th.
+const WRAP_UP_RESERVE: u64 = 80_000;
+
+/// The token count at which to start wrapping up: the auto-compact window
+/// less the reserve. A small window gives up a quarter of itself at most, so
+/// most of it stays for the work.
+fn wrap_up_at(compact_window: u64) -> u64 {
+    compact_window - WRAP_UP_RESERVE.min(compact_window / 4)
 }
 
 /// Share of the last turn's prompt served from the cache, as a percentage.
@@ -1946,7 +1980,75 @@ mod tests {
         }"#;
         let input: StatusInput = serde_json::from_str(json).expect("auto-compact JSON deserializes");
         let output = render(&input);
-        assert!(output.contains("███░░░┊░░░░░░░░░"), "got: {output}");
+        // The wrap-up mark sits at 320k, cell 5, one cell left of the tick.
+        assert!(output.contains("███░░│░┊░░░░░░░░░"), "got: {output}");
+        assert!(!output.contains("wrap up"), "got: {output}");
+    }
+
+    // --- wrap-up mark ---
+
+    #[test]
+    fn wrap_up_reserves_room_for_a_retro() {
+        assert_eq!(wrap_up_at(400_000), 320_000);
+        assert_eq!(wrap_up_at(500_000), 420_000);
+        // A small window gives up a quarter of itself, no more.
+        assert_eq!(wrap_up_at(100_000), 75_000);
+    }
+
+    fn render_context(used_percentage: u64, tokens: u64) -> String {
+        let json = format!(
+            r#"{{
+            "workspace": {{"current_dir": "/tmp"}},
+            "context_window": {{
+                "context_window_size": 1000000, "used_percentage": {used_percentage},
+                "current_usage": {{"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": {tokens}}}
+            }}
+        }}"#
+        );
+        let input: StatusInput = serde_json::from_str(&json).expect("context JSON deserializes");
+        render(&input)
+    }
+
+    #[test]
+    fn statusline_stays_quiet_below_the_wrap_up_mark() {
+        // 310k is 78% of 400k, 10k short of the mark.
+        let output = render_context(78, 310_000);
+        assert!(output.contains("█████│░┊░░░░░░░░░"), "got: {output}");
+        assert!(!output.contains("wrap up"), "got: {output}");
+    }
+
+    #[test]
+    fn statusline_says_wrap_up_past_the_mark() {
+        // 330k is 83% of 400k, 10k past the mark.
+        let output = render_context(83, 330_000);
+        assert!(output.contains("█████│░┊░░░░░░░░░"), "got: {output}");
+        assert!(output.contains(&format!("{ORANGE}330k wrap up")), "got: {output}");
+    }
+
+    #[test]
+    fn statusline_says_wrap_up_exactly_at_the_mark() {
+        let output = render_context(80, 320_000);
+        assert!(output.contains("320k wrap up"), "got: {output}");
+    }
+
+    #[test]
+    fn statusline_keeps_the_wrap_up_mark_left_of_a_close_tick() {
+        // A 150k window puts the tick at cell 2 and the mark (112.5k) in the
+        // same cell; the mark moves one cell left so both stay readable.
+        let output = render_context(50, 75_000);
+        assert!(output.contains("█│░┊░░░░░░░░░░░░░"), "got: {output}");
+    }
+
+    #[test]
+    fn statusline_drops_the_wrap_up_mark_with_no_room_left_of_the_tick() {
+        // A 20k window ticks at cell 0. No cell lies left of it, so the mark
+        // is dropped and the badge alone says when to wrap up (15k).
+        let quiet = render_context(50, 10_000);
+        assert!(quiet.contains("┊░░░░░░░░░░░░░░░"), "got: {quiet}");
+        assert!(!quiet.contains('│'), "got: {quiet}");
+        assert!(!quiet.contains("wrap up"), "got: {quiet}");
+        let due = render_context(80, 16_000);
+        assert!(due.contains("16k wrap up"), "got: {due}");
     }
 
     #[test]
@@ -1961,8 +2063,8 @@ mod tests {
         }"#;
         let input: StatusInput = serde_json::from_str(json).expect("near-compaction JSON deserializes");
         let output = render(&input);
-        assert!(output.contains("██████┊░░░░░░░░░"), "got: {output}");
-        assert!(output.contains(&format!("{RED}368k")), "got: {output}");
+        assert!(output.contains("█████│█┊░░░░░░░░░"), "got: {output}");
+        assert!(output.contains(&format!("{RED}368k wrap up")), "got: {output}");
     }
 
     #[test]
@@ -1978,6 +2080,9 @@ mod tests {
         let input: StatusInput = serde_json::from_str(json).expect("200k-window JSON deserializes");
         let output = render(&input);
         assert!(!output.contains('┊'));
+        // No auto-compact window to stay ahead of, so no wrap-up mark either.
+        assert!(!output.contains('│'));
+        assert!(!output.contains("wrap up"));
     }
 
     #[test]
